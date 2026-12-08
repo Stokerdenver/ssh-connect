@@ -59,7 +59,14 @@ dirs = "5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# Local web UI for managing saved hosts (`ssh-connect ui`), 127.0.0.1 only
+# catch_unwind on async tool calls so one panic does not drop the MCP session
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+# Cancels broker peer sessions when an owner listener shuts down
+tokio-util = { version = "0.7", features = ["rt"] }
+
+# Local web UI for managing saved hosts (`ssh-connect ui`).
+# Loopback by default; `--bind` can widen it.
 tiny_http = "0.12"
 
 # Windows Credential Manager (saved passwords) and broker-owner verification.
@@ -88,4 +95,8 @@ opt-level      = 3        # network/crypto tool — favor speed over min size
 lto            = "fat"
 codegen-units  = 1
 strip          = "symbols"
-panic          = "abort"
+# Unwind, not abort: a panic on a worker thread must not kill the process.
+# Release builds used to abort, so any panic looked like "the MCP server
+# fell off" and the client had to be reconnected by hand. Tool handlers
+# also catch_unwind and return an error for panics on the call itself.
+panic          = "unwind"

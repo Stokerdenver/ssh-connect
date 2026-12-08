@@ -52,7 +52,11 @@ pub struct ConnectParams {
     pub passphrase: Option<String>,
     /// ssh-agent identities are offered automatically; pass false to disable.
     pub use_agent: Option<bool>,
-    /// COM/serial port name, e.g. COM3 (serial).
+    #[cfg_attr(windows, doc = "COM port name, e.g. COM3 (serial).")]
+    #[cfg_attr(
+        not(windows),
+        doc = "Serial device path, e.g. /dev/ttyUSB0 or /dev/ttyACM0 on Linux, /dev/tty.usbserial-* or /dev/cu.usbserial-* on macOS."
+    )]
     pub serial_port: Option<String>,
     /// Serial baud rate (default 9600).
     pub baud: Option<u32>,

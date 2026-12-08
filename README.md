@@ -2,6 +2,103 @@
 
 **English** | [Русский](README.ru.md)
 
+MCP server for SSH, Telnet, and serial. One binary. Passwords stay out of the chat.
+The process speaks MCP on stdin/stdout; clients start it for you.
+
+## Install and run
+
+Pick an OS. Each block is: download the latest release, put the binary on `PATH`,
+paste a stdio config. Asset names match `.github/workflows/release.yml`.
+
+### Linux
+
+```sh
+curl -fsSL -o /tmp/ssh-connect.tar.gz \
+  https://github.com/Stokerdenver/ssh-connect/releases/latest/download/ssh-connect-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf /tmp/ssh-connect.tar.gz -C /tmp
+sudo install -m 755 /tmp/ssh-connect /usr/local/bin/ssh-connect
+```
+
+```json
+{
+  "mcpServers": {
+    "ssh-connect": { "command": "ssh-connect" }
+  }
+}
+```
+
+### macOS (Apple silicon)
+
+```sh
+curl -fsSL -o /tmp/ssh-connect.tar.gz \
+  https://github.com/Stokerdenver/ssh-connect/releases/latest/download/ssh-connect-aarch64-apple-darwin.tar.gz
+tar -xzf /tmp/ssh-connect.tar.gz -C /tmp
+sudo install -m 755 /tmp/ssh-connect /usr/local/bin/ssh-connect
+xattr -d com.apple.quarantine /usr/local/bin/ssh-connect 2>/dev/null || true
+```
+
+Same JSON as Linux. Intel Macs are not in the release assets — build from source
+(`cargo build --release`) or run the Linux notes' "Build" section on that machine.
+
+### Windows
+
+PowerShell:
+
+```powershell
+$zip = "$env:TEMP\ssh-connect.zip"
+$dir = "$env:LOCALAPPDATA\ssh-connect"
+Invoke-WebRequest -Uri "https://github.com/Stokerdenver/ssh-connect/releases/latest/download/ssh-connect-x86_64-pc-windows-msvc.zip" -OutFile $zip
+Expand-Archive $zip -DestinationPath $dir -Force
+```
+
+```json
+{
+  "mcpServers": {
+    "ssh-connect": {
+      "command": "C:\\Users\\YOU\\AppData\\Local\\ssh-connect\\ssh-connect.exe"
+    }
+  }
+}
+```
+
+Replace `YOU` with your profile name (the expanded path is `%LOCALAPPDATA%\\ssh-connect\\ssh-connect.exe`). Forward slashes work too.
+
+### Start
+
+No arguments: an MCP client speaking on stdin gets the server; a terminal (or a
+double-click) opens the saved-hosts page. Logs go to stderr (`RUST_LOG=info`).
+
+```sh
+ssh-connect ui
+ssh-connect ui --port 8787
+ssh-connect ui --bind 0.0.0.0 --port 8787 --no-browser
+```
+
+`--bind` defaults to `127.0.0.1`. `0.0.0.0` (or `::`) listens on every interface.
+The page still requires the one-time token printed in the console, and it checks
+`Host` / `Origin`. Treat the token as a password — do not publish the port.
+Open it by IP (`http://192.168.x.x:8787/#token=…`); a DNS name is rejected so a
+rebinding site cannot impersonate the UI.
+
+Per-client setup (Claude Code, Codex, Zed, VS Code, OpenCode, Cline, …) is under
+[MCP clients](#mcp-clients).
+
+## If the client says the server disconnected
+
+A tool error, a dropped SSH session, or a panic inside a tool does not exit the
+process: the tool result is an error and the stdio session stays up. Release
+builds unwind panics instead of aborting.
+
+Several clients share one broker. The first process is the owner and holds the
+live sessions. If that process exits, the others notice, elect a new owner, and
+keep their own stdio sessions — you should not have to click reconnect on those
+clients. Sessions that lived in the old owner are closed; open them again.
+
+This process itself still exits when *its* client closes stdin, or when the OS
+kills it. Nothing inside the binary can survive `SIGKILL`; that client has to
+start it again. There is no extra wrapper: reconnecting the broker is done in
+process, which is what actually keeps the MCP session.
+
 > Fork of [mixelpixx/SSH-Connect](https://github.com/mixelpixx/SSH-Connect) (MIT).
 > This fork adds a local web UI for saved hosts, keeps passwords out of the chat, and
 > fixes the security problems listed below. Everything else — all 38 tools, the skills
@@ -23,9 +120,10 @@ check each one with **Test connection**.
   pass through the model, the chat or the LLM provider.
 - Changes apply immediately, without restarting the MCP client: the server re-reads the
   host list on every call.
-- The page listens on `127.0.0.1` only, on a random port, and requires the per-run token
-  from the link printed in the console. It checks `Host` / `Origin`, sends a strict
-  Content-Security-Policy, and can set or delete secrets but never display them.
+- The page listens on `127.0.0.1` by default (see `--bind`), on a chosen or random
+  port, and requires the per-run token from the link printed in the console. It checks
+  `Host` / `Origin`, sends a strict Content-Security-Policy, and can set or delete
+  secrets but never display them.
 
 Details: [Saved hosts and the web UI](#saved-hosts-and-the-web-ui).
 
@@ -139,7 +237,7 @@ attached to every tagged release on the
 [Releases page](https://github.com/Stokerdenver/ssh-connect/releases/latest) (produced by
 the `release` GitHub Actions workflow).
 
-## Register with an MCP client
+## MCP clients
 
 Claude Code:
 
@@ -167,6 +265,36 @@ point at `ssh-connect.exe` and escape backslashes in JSON
 (`"C:\\Tools\\ssh-connect\\ssh-connect.exe"`) or use forward slashes. Thanks to the
 broker, several clients (say, VS Code and OpenCode) can run at once and share the same
 live sessions.
+
+### Zed
+
+Zed (Zed Code) reads MCP servers from `context_servers` in `settings.json`
+(`~/.config/zed/settings.json` on Linux, `~/Library/Application Support/Zed/settings.json`
+on macOS, `%APPDATA%\\Zed\\settings.json` on Windows):
+
+```json
+{
+  "context_servers": {
+    "ssh-connect": {
+      "source": "custom",
+      "command": "ssh-connect",
+      "args": [],
+      "env": {}
+    }
+  }
+}
+```
+
+On Windows set `command` to the full path of `ssh-connect.exe`.
+
+### Codex
+
+The Codex CLI reads `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.ssh-connect]
+command = "ssh-connect"
+```
 
 ### VS Code
 
@@ -300,8 +428,10 @@ still use them as context or as custom instructions/rules.
 Run `ssh-connect ui` (or just double-click `ssh-connect.exe`) to open a local page for
 managing saved hosts: name, address, port, user, password **or** private key (+ passphrase),
 enable password for network gear, description for the agent, and a "test connection"
-button. The page listens on `127.0.0.1` only and every request needs the per-run token in
-the link printed to the console.
+button. By default the page listens on `127.0.0.1` (pass `--bind 0.0.0.0 --port 8787`
+to listen on every interface) and every request needs the per-run token in the link
+printed to the console. On a non-loopback bind the token is a network password: do not
+publish the port, and open the page by IP — DNS names fail the `Host` check.
 
 - Hosts live in `~/.ssh-connect/hosts.toml` (`%USERPROFILE%\.ssh-connect\hosts.toml`),
   never in the current directory. The server re-reads it on every call, so a host added
@@ -393,9 +523,12 @@ Before attaching as a proxy, an instance checks that the endpoint is served by t
 OS user (Windows: the pipe server's token SID; Unix: `SO_PEERCRED`), so another account
 cannot squat the well-known name and receive forwarded tool calls.
 
-Limitation: if the owner process exits, existing proxies do not currently re-elect a new
-owner mid-session — restart the affected client. A newly started instance always elects
-correctly (and clears a stale socket).
+If the owner process exits, each proxy notices the dropped link and elects again
+without leaving its stdio session, so those MCP clients stay connected. One of them
+becomes the new owner (or attaches to one that already did). Live SSH/serial sessions
+were in the old process and are gone — open them again. A newly started instance
+still elects correctly and clears a stale socket. The process that the exiting
+client had spawned still ends with that client; only the peers survive in place.
 
 ## Tests
 
@@ -404,9 +537,9 @@ cargo test --bin ssh-connect
 ```
 
 Unit tests cover the telnet IAC parser, prompt/ANSI output handling, the host inventory,
-`ssh -G` alias resolution, serial-port probing, and the legacy SSH algorithm set.
-Protocol and broker behavior are checked by sending an `initialize` + `tools/list`
-sequence to the binary and by running two instances to confirm owner/proxy election.
+`ssh -G` alias resolution, serial-port probing, the legacy SSH algorithm set, UI bind
+checks, and OS-specific UI copy. Broker election is checked in-process: a proxy
+becomes the owner when the previous owner exits, and a later instance attaches to it.
 
 ## License
 

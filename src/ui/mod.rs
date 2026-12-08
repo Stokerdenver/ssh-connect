@@ -1,6 +1,7 @@
 //! `ssh-connect ui` — a small local web page for managing saved hosts.
 //!
-//! * Listens on 127.0.0.1 only, on a random port, and opens the browser.
+//! * Listens on 127.0.0.1 by default (override with `--bind`), on a random port,
+//!   and opens the browser.
 //! * Every API call needs a per-run random token (carried in the URL fragment,
 //!   which browsers never send to servers or in Referer) as a Bearer header.
 //!   Cross-site pages cannot read it, cannot send the header without a CORS
@@ -11,6 +12,7 @@
 //! so changes here apply to the agent immediately.
 
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -29,25 +31,115 @@ const MAX_BODY: usize = 64 * 1024;
 
 pub struct UiOptions {
     pub port: u16,
+    /// Local address to bind. Default is loopback; `0.0.0.0` / `::` listen on
+    /// every interface. The page token is still required.
+    pub bind: IpAddr,
     pub open_browser: bool,
+}
+
+impl Default for UiOptions {
+    fn default() -> Self {
+        Self {
+            port: 0,
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            open_browser: true,
+        }
+    }
+}
+
+/// Strings the browser shows. One binary, so this follows the host OS rather
+/// than a browser user-agent.
+struct UiCopy {
+    serial_tab: &'static str,
+    serial_label: &'static str,
+    serial_placeholder: &'static str,
+    serial_hint: &'static str,
+    key_placeholder: &'static str,
+    missing_serial: &'static str,
+    /// Fits the sentence «Пароли хранятся в …».
+    secrets_phrase: &'static str,
+}
+
+fn ui_copy() -> UiCopy {
+    if cfg!(windows) {
+        UiCopy {
+            serial_tab: "COM-порт",
+            serial_label: "COM-порт",
+            serial_placeholder: "COM3",
+            serial_hint: "Имя порта из диспетчера устройств, например COM3.",
+            key_placeholder: r"C:\Users\you\.ssh\id_ed25519",
+            missing_serial: "укажите COM-порт (например, COM3)",
+            secrets_phrase: "диспетчере учётных данных Windows (файлы хостов — в %USERPROFILE%\\.ssh-connect\\, пароль в файл не пишется)",
+        }
+    } else if cfg!(target_os = "macos") {
+        UiCopy {
+            serial_tab: "Serial",
+            serial_label: "Устройство",
+            serial_placeholder: "/dev/tty.usbserial-*",
+            serial_hint: "Путь к устройству, например /dev/tty.usbserial-A1B2 или /dev/cu.usbserial-A1B2.",
+            key_placeholder: "~/.ssh/id_ed25519",
+            missing_serial: "укажите устройство (например, /dev/tty.usbserial-… или /dev/cu.usbserial-…)",
+            secrets_phrase: "~/.ssh-connect/secrets.json (права 0600); список хостов — ~/.ssh-connect/hosts.toml",
+        }
+    } else {
+        UiCopy {
+            serial_tab: "Serial",
+            serial_label: "Устройство",
+            serial_placeholder: "/dev/ttyUSB0",
+            serial_hint: "Путь к устройству, например /dev/ttyUSB0 или /dev/ttyACM0.",
+            key_placeholder: "~/.ssh/id_ed25519",
+            missing_serial: "укажите устройство (например, /dev/ttyUSB0)",
+            secrets_phrase: "~/.ssh-connect/secrets.json (права 0600); список хостов — ~/.ssh-connect/hosts.toml",
+        }
+    }
+}
+
+fn render_index() -> String {
+    let c = ui_copy();
+    INDEX_HTML
+        .replace("%%SERIAL_TAB%%", c.serial_tab)
+        .replace("%%SERIAL_LABEL%%", c.serial_label)
+        .replace("%%SERIAL_PH%%", c.serial_placeholder)
+        .replace("%%SERIAL_HINT%%", c.serial_hint)
+        .replace("%%KEY_PH%%", c.key_placeholder)
+}
+
+fn secrets_location_line() -> String {
+    let dir = crate::config::data_dir();
+    if cfg!(windows) {
+        format!(
+            "Диспетчер учётных данных Windows (не файл). Каталог: {}",
+            dir.display()
+        )
+    } else {
+        dir.join("secrets.json").display().to_string()
+    }
 }
 
 /// Run the UI until the user stops it. Blocking; call from a blocking thread
 /// with a handle to the async runtime (used for "test connection").
 pub fn run(rt: tokio::runtime::Handle, opts: UiOptions) -> anyhow::Result<()> {
-    let server = Server::http(("127.0.0.1", opts.port))
-        .map_err(|e| anyhow::anyhow!("cannot listen on 127.0.0.1:{}: {e}", opts.port))?;
+    let listen = std::net::SocketAddr::new(opts.bind, opts.port);
+    let server = Server::http(listen)
+        .map_err(|e| anyhow::anyhow!("cannot listen on {listen}: {e}"))?;
     let port = server
         .server_addr()
         .to_ip()
         .map(|a| a.port())
         .ok_or_else(|| anyhow::anyhow!("no TCP listen address"))?;
     let token = uuid::Uuid::new_v4().simple().to_string();
-    let url = format!("http://127.0.0.1:{port}/#token={token}");
+    let browse = browse_host(opts.bind);
+    let url = format!("http://{browse}:{port}/#token={token}");
 
     eprintln!();
     eprintln!("  SSH-Connect — управление хостами");
+    eprintln!("  Слушает: {}:{port}", opts.bind);
     eprintln!("  Откройте в браузере: {url}");
+    if !opts.bind.is_loopback() {
+        eprintln!("  Внимание: страница доступна не только с этого компьютера.");
+        eprintln!("  Токен в ссылке — пароль. Не открывайте порт в недоверенную сеть.");
+        eprintln!("  В браузере указывайте IP-адрес, не DNS-имя (проверка Host отклоняет имена).");
+    }
     eprintln!("  Хосты:  {}", Inventory::path().display());
     eprintln!("  Пароли: {}", secrets::backend_name());
     eprintln!("  Остановить: закройте это окно или нажмите Ctrl+C.");
@@ -56,7 +148,12 @@ pub fn run(rt: tokio::runtime::Handle, opts: UiOptions) -> anyhow::Result<()> {
         open_browser(&url);
     }
 
-    let ctx = Ctx { rt, token, port };
+    let ctx = Ctx {
+        rt,
+        token,
+        port,
+        bind: opts.bind,
+    };
     for req in server.incoming_requests() {
         let stop = handle(&ctx, req);
         if stop {
@@ -71,6 +168,75 @@ struct Ctx {
     rt: tokio::runtime::Handle,
     token: String,
     port: u16,
+    bind: IpAddr,
+}
+
+fn browse_host(bind: IpAddr) -> String {
+    match bind {
+        IpAddr::V4(v4) if v4.is_unspecified() || v4.is_loopback() => "127.0.0.1".to_string(),
+        IpAddr::V6(v6) if v6.is_unspecified() || v6.is_loopback() => "[::1]".to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+        other => other.to_string(),
+    }
+}
+
+/// `Host` is acceptable for this listener.
+///
+/// Loopback names are always allowed. A specific bind address allows that
+/// address. A wildcard bind (`0.0.0.0` / `::`) allows any IP literal on the
+/// same port, and rejects DNS names so a rebinding site cannot satisfy the
+/// check. The per-run token is still required.
+fn host_allowed(header: &str, bind: IpAddr, port: u16) -> bool {
+    let Some((name, hdr_port)) = split_host_header(header.trim()) else {
+        return false;
+    };
+    match hdr_port {
+        Some(p) if p == port => {}
+        None if port == 80 => {}
+        _ => return false,
+    }
+    if name.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let Ok(ip) = name.parse::<IpAddr>() else {
+        return false;
+    };
+    if ip.is_loopback() {
+        return true;
+    }
+    match bind {
+        IpAddr::V4(v4) if v4.is_unspecified() => true,
+        IpAddr::V6(v6) if v6.is_unspecified() => true,
+        specific => ip == specific,
+    }
+}
+
+fn split_host_header(header: &str) -> Option<(&str, Option<u16>)> {
+    if let Some(rest) = header.strip_prefix('[') {
+        let (addr, tail) = rest.split_once(']')?;
+        let port = match tail {
+            "" => None,
+            p if p.starts_with(':') => Some(p[1..].parse().ok()?),
+            _ => return None,
+        };
+        return Some((addr, port));
+    }
+    match header.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && !host.contains(':') => {
+            Some((host, Some(port.parse().ok()?)))
+        }
+        _ => Some((header, None)),
+    }
+}
+
+fn origin_allowed(origin: &str, bind: IpAddr, port: u16) -> bool {
+    let Some(rest) = origin.trim().strip_prefix("http://") else {
+        return false;
+    };
+    if rest.contains('/') {
+        return false;
+    }
+    host_allowed(rest, bind, port)
 }
 
 fn header(name: &str, value: &str) -> Header {
@@ -115,23 +281,16 @@ fn header_value<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
 
 /// Returns true when the server should stop.
 fn handle(ctx: &Ctx, mut req: Request) -> bool {
-    // DNS-rebinding guard: only our own origin names are acceptable.
-    let allowed_hosts = [
-        format!("127.0.0.1:{}", ctx.port),
-        format!("localhost:{}", ctx.port),
-    ];
+    // DNS-rebinding guard. See `host_allowed`.
     match header_value(&req, "Host") {
-        Some(h) if allowed_hosts.iter().any(|a| a.eq_ignore_ascii_case(h)) => {}
+        Some(h) if host_allowed(h, ctx.bind, ctx.port) => {}
         _ => {
             err(req, 421, "bad host");
             return false;
         }
     }
     if let Some(origin) = header_value(&req, "Origin") {
-        let ok = allowed_hosts
-            .iter()
-            .any(|a| origin.eq_ignore_ascii_case(&format!("http://{a}")));
-        if !ok {
+        if !origin_allowed(origin, ctx.bind, ctx.port) {
             err(req, 403, "cross-origin request refused");
             return false;
         }
@@ -141,7 +300,7 @@ fn handle(ctx: &Ctx, mut req: Request) -> bool {
     let method = req.method().clone();
 
     if method == Method::Get && (url == "/" || url == "/index.html") {
-        let r = Response::from_string(INDEX_HTML)
+        let r = Response::from_string(render_index())
             .with_header(header("Content-Type", "text/html; charset=utf-8"));
         let _ = req.respond(with_security_headers(r));
         return false;
@@ -274,7 +433,8 @@ fn api_state() -> ApiResult {
             "host_key_check_env": std::env::var("SSHCONNECT_HOST_KEY_CHECK").ok().filter(|v| !v.is_empty()),
         },
         "inventory_path": Inventory::path().display().to_string(),
-        "secret_backend": secrets::backend_name(),
+        "secret_backend": ui_copy().secrets_phrase,
+        "secrets_location": secrets_location_line(),
         "known_hosts": hostkeys::known_hosts_path().display().to_string(),
     }))
 }
@@ -389,7 +549,7 @@ fn api_save(body: Value) -> ApiResult {
         }
         Protocol::Serial => {
             if entry.serial_port.is_none() {
-                return Err(bad("укажите COM-порт"));
+                return Err(bad(ui_copy().missing_serial));
             }
             entry.host = None;
             entry.port = None;
@@ -559,7 +719,7 @@ async fn test_connection(e: &HostEntry) -> Result<(String, Option<String>), Stri
             Ok((format!("{host}:{port} — TCP-порт доступен (вход по Telnet проверяется при подключении)"), None))
         }
         Protocol::Serial => {
-            let sp = e.serial_port.clone().ok_or("не указан COM-порт")?;
+            let sp = e.serial_port.clone().ok_or(ui_copy().missing_serial)?;
             let baud = e.baud.unwrap_or(9600);
             crate::transport::serial::SerialTransport::open(&sp, baud)
                 .map_err(|err| err.to_string())?;
@@ -618,5 +778,83 @@ fn open_browser(url: &str) {
     let r: std::io::Result<()> = Ok(());
     if let Err(e) = r {
         eprintln!("  (не удалось открыть браузер автоматически: {e})");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn loopback_bind_rejects_other_hosts() {
+        let bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert!(host_allowed("127.0.0.1:9", bind, 9));
+        assert!(host_allowed("localhost:9", bind, 9));
+        assert!(host_allowed("[::1]:9", bind, 9));
+        assert!(!host_allowed("192.168.1.5:9", bind, 9));
+        assert!(!host_allowed("evil.example:9", bind, 9));
+        assert!(!host_allowed("127.0.0.1:10", bind, 9));
+    }
+
+    #[test]
+    fn wildcard_bind_allows_ip_literals_only() {
+        let bind = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        assert!(host_allowed("192.168.1.5:9", bind, 9));
+        assert!(host_allowed("10.0.0.8:9", bind, 9));
+        assert!(host_allowed("127.0.0.1:9", bind, 9));
+        assert!(!host_allowed("evil.example:9", bind, 9));
+        assert!(!host_allowed("192.168.1.5:10", bind, 9));
+        assert!(origin_allowed("http://192.168.1.5:9", bind, 9));
+        assert!(!origin_allowed("http://evil.example:9", bind, 9));
+        assert!(!origin_allowed("https://192.168.1.5:9", bind, 9));
+    }
+
+    #[test]
+    fn specific_bind_allows_that_address() {
+        let bind = "10.1.2.3".parse().unwrap();
+        assert!(host_allowed("10.1.2.3:80", bind, 80));
+        assert!(host_allowed("10.1.2.3", bind, 80));
+        assert!(!host_allowed("10.9.9.9:80", bind, 80));
+        assert!(!host_allowed("my-host:80", bind, 80));
+    }
+
+    #[test]
+    fn index_html_matches_host_os() {
+        let html = render_index();
+        assert!(!html.contains("%%"));
+        let copy = ui_copy();
+        assert!(html.contains(copy.serial_placeholder));
+        assert!(html.contains(copy.key_placeholder));
+        assert!(html.contains(copy.serial_hint));
+        if cfg!(windows) {
+            assert!(html.contains("COM3"));
+            assert!(html.contains("COM-порт"));
+            assert!(!html.contains("/dev/ttyUSB0"));
+        } else if cfg!(target_os = "macos") {
+            assert!(html.contains("/dev/tty.usbserial-*"));
+            assert!(html.contains("~/.ssh/id_ed25519"));
+            assert!(!html.contains("placeholder=\"COM3\""));
+            assert!(!html.contains(">COM-порт<"));
+        } else {
+            assert!(html.contains("/dev/ttyUSB0"));
+            assert!(html.contains("~/.ssh/id_ed25519"));
+            assert!(!html.contains("placeholder=\"COM3\""));
+            assert!(!html.contains(">COM-порт<"));
+        }
+    }
+
+    #[test]
+    fn secrets_phrase_matches_host_os() {
+        let phrase = ui_copy().secrets_phrase;
+        if cfg!(windows) {
+            assert!(phrase.contains("USERPROFILE"));
+            assert!(phrase.contains("учётных данных"));
+            assert!(!phrase.contains("secrets.json"));
+        } else {
+            assert!(phrase.contains("secrets.json"));
+            assert!(phrase.contains("hosts.toml"));
+            assert!(!phrase.contains("USERPROFILE"));
+        }
     }
 }
