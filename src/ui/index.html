@@ -102,7 +102,7 @@ footer { display: flex; justify-content: space-between; align-items: center; col
 
     <div class="row" style="margin-top:12px">
       <div class="seg" id="proto">
-        <button data-v="ssh" class="on">SSH</button><button data-v="telnet">Telnet</button><button data-v="serial">COM-порт</button>
+        <button data-v="ssh" class="on">SSH</button><button data-v="telnet">Telnet</button><button data-v="serial">%%SERIAL_TAB%%</button>
       </div>
     </div>
 
@@ -114,8 +114,9 @@ footer { display: flex; justify-content: space-between; align-items: center; col
     </div>
     <div class="grid serial" id="serial-grid" hidden>
       <div><label for="f-name2">Название <span style="color:var(--faint)">— так его видит агент</span></label><input id="f-name2" placeholder="например, console-a" autocomplete="off"></div>
-      <div><label for="f-com">COM-порт</label><input id="f-com" placeholder="COM3" autocomplete="off"></div>
+      <div><label for="f-com">%%SERIAL_LABEL%%</label><input id="f-com" placeholder="%%SERIAL_PH%%" autocomplete="off"></div>
       <div><label for="f-baud">Скорость</label><input id="f-baud" inputmode="numeric" placeholder="9600" autocomplete="off"></div>
+      <div class="hint" style="grid-column:1/-1">%%SERIAL_HINT%%</div>
     </div>
     <div class="full"><label for="f-desc">Описание для агента <span style="color:var(--faint)">(необязательно)</span></label>
       <input id="f-desc" placeholder="Например: тестовый стенд m300, ветка 4.2" autocomplete="off"></div>
@@ -132,7 +133,7 @@ footer { display: flex; justify-content: space-between; align-items: center; col
     </div>
     <div id="key-block" class="full" hidden>
       <div class="grid" style="grid-template-columns:2fr 1fr;margin-top:0">
-        <div><label for="f-key">Путь к ключу</label><input id="f-key" placeholder="C:\Users\you\.ssh\id_ed25519" autocomplete="off"></div>
+        <div><label for="f-key">Путь к ключу</label><input id="f-key" placeholder="%%KEY_PH%%" autocomplete="off"></div>
         <div><label for="f-phrase">Пароль ключа</label><input id="f-phrase" type="password" placeholder="если ключ зашифрован" autocomplete="new-password"></div>
       </div>
       <div class="hint" id="phrase-hint"></div>
@@ -351,7 +352,8 @@ footer { display: flex; justify-content: space-between; align-items: center; col
     if (s.host_key_check_env) notes.push('Переменная SSHCONNECT_HOST_KEY_CHECK=' + s.host_key_check_env + ' перекрывает проверку ключей.');
     $('env-note').textContent = notes.join(' ');
     const meta = $('meta'); meta.textContent = '';
-    for (const [k, val] of [['Список хостов', state.inventory_path], ['Ключи хостов', state.known_hosts],
+    for (const [k, val] of [['Список хостов', state.inventory_path], ['Пароли', state.secrets_location],
+                            ['Ключи хостов', state.known_hosts],
                             ['Сейчас папка для файлов', s.transfer_dir_effective]]) {
       const line = document.createElement('div');
       const c = document.createElement('code'); c.textContent = val;
