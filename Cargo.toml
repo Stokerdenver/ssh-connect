@@ -15,6 +15,7 @@ rmcp = { version = "1.8", features = [
     "client",
     "macros",
     "transport-io",
+    "transport-streamable-http-server",
 ] }
 
 # SSH + SFTP (pure Rust, no C dependencies)
@@ -69,6 +70,20 @@ tokio-util = { version = "0.7", features = ["rt"] }
 # Loopback by default; `--bind` can widen it.
 tiny_http = "0.12"
 
+# `ssh-connect mcp-http` — MCP over Streamable HTTP.
+# rustls uses ring, the same crypto provider as russh, so TLS does not pull
+# in the aws-lc C toolchain.
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+bytes = "1"
+tower = { version = "0.5", features = ["util"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-pemfile = "2"
+
 # Windows Credential Manager (saved passwords) and broker-owner verification.
 # Declared for every target so the FFI can be type-checked on any OS with
 # RUSTFLAGS="--cfg ssh_connect_wincheck"; it is only linked on Windows.
@@ -86,6 +101,7 @@ libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+rcgen = "0.13"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ssh_connect_wincheck)"] }

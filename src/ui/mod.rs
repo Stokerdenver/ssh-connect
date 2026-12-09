@@ -22,6 +22,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::config::{HostEntry, Inventory, Settings};
 use crate::hostkeys;
+use crate::http_guard::{constant_time_eq, host_allowed, origin_allowed};
 use crate::paths;
 use crate::secrets::{self, SecretKind};
 use crate::transport::Protocol;
@@ -180,65 +181,6 @@ fn browse_host(bind: IpAddr) -> String {
     }
 }
 
-/// `Host` is acceptable for this listener.
-///
-/// Loopback names are always allowed. A specific bind address allows that
-/// address. A wildcard bind (`0.0.0.0` / `::`) allows any IP literal on the
-/// same port, and rejects DNS names so a rebinding site cannot satisfy the
-/// check. The per-run token is still required.
-fn host_allowed(header: &str, bind: IpAddr, port: u16) -> bool {
-    let Some((name, hdr_port)) = split_host_header(header.trim()) else {
-        return false;
-    };
-    match hdr_port {
-        Some(p) if p == port => {}
-        None if port == 80 => {}
-        _ => return false,
-    }
-    if name.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let Ok(ip) = name.parse::<IpAddr>() else {
-        return false;
-    };
-    if ip.is_loopback() {
-        return true;
-    }
-    match bind {
-        IpAddr::V4(v4) if v4.is_unspecified() => true,
-        IpAddr::V6(v6) if v6.is_unspecified() => true,
-        specific => ip == specific,
-    }
-}
-
-fn split_host_header(header: &str) -> Option<(&str, Option<u16>)> {
-    if let Some(rest) = header.strip_prefix('[') {
-        let (addr, tail) = rest.split_once(']')?;
-        let port = match tail {
-            "" => None,
-            p if p.starts_with(':') => Some(p[1..].parse().ok()?),
-            _ => return None,
-        };
-        return Some((addr, port));
-    }
-    match header.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() && !host.contains(':') => {
-            Some((host, Some(port.parse().ok()?)))
-        }
-        _ => Some((header, None)),
-    }
-}
-
-fn origin_allowed(origin: &str, bind: IpAddr, port: u16) -> bool {
-    let Some(rest) = origin.trim().strip_prefix("http://") else {
-        return false;
-    };
-    if rest.contains('/') {
-        return false;
-    }
-    host_allowed(rest, bind, port)
-}
-
 fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("static header")
 }
@@ -373,10 +315,6 @@ fn handle(ctx: &Ctx, mut req: Request) -> bool {
         Err((status, msg)) => err(req, status, msg),
     }
     false
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 type ApiResult = Result<Value, (u16, String)>;

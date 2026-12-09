@@ -8,6 +8,8 @@ mod config;
 mod discovery;
 mod error;
 mod hostkeys;
+mod http_guard;
+mod mcp_http;
 mod paths;
 mod secrets;
 mod server;
@@ -31,17 +33,34 @@ Usage:
       open the local page for managing saved hosts
       --bind ADDR   listen address (default 127.0.0.1). --host is the same flag.
                     0.0.0.0 listens on every interface; the page token is a password.
+                    This is the hosts page only. It does not speak MCP.
       --port N      TCP port (default: a free port chosen by the OS)
       --no-browser  do not open a browser
+  ssh-connect mcp-http [--bind ADDR] [--port N] [--token TOKEN]
+                       [--tls-cert FILE --tls-key FILE]
+      serve MCP over Streamable HTTP so a client on another machine can connect
+      --bind ADDR      listen address (default 127.0.0.1). --host is the same flag.
+      --port N         TCP port (default 8080). The URL stays stable for clients.
+      --token TOKEN    bearer token, treated as a password. Or set SSHCONNECT_MCP_TOKEN.
+                       If neither is set, a random token is printed once to stderr.
+                       Prefer the environment variable: --token is visible in the process list.
+      --tls-cert FILE  PEM certificate (required when --bind is not loopback)
+      --tls-key FILE   unencrypted PEM private key (required together with --tls-cert)
+      Endpoint: http://<host>:<port>/mcp   (https:// when TLS is configured)
+      Header:   Authorization: Bearer <token>
+      Plain HTTP is only allowed on a loopback address (127.0.0.1, ::1, and the
+      rest of 127.0.0.0/8). Any other address refuses to start without TLS.
+      The hosts page is still `ssh-connect ui`. This command does not serve it.
   ssh-connect --version
   ssh-connect --help
 
-With no arguments, a terminal opens the UI; a pipe starts the MCP server.
+With no arguments, a terminal opens the UI; a pipe starts the MCP server on stdio.
 Logging goes to stderr (RUST_LOG=info). A failed tool call does not exit the process.";
 
 enum Mode {
     Mcp,
     Ui(ui::UiOptions),
+    McpHttp(mcp_http::McpHttpOptions),
 }
 
 fn parse_bind(s: &str) -> Result<IpAddr> {
@@ -67,6 +86,7 @@ fn parse_args_from(args: &[String]) -> Result<Mode> {
     match args.first().map(String::as_str) {
         None => Ok(Mode::Mcp),
         Some("ui") => Ok(Mode::Ui(parse_ui_args(&args[1..])?)),
+        Some("mcp-http") => Ok(Mode::McpHttp(parse_mcp_http_args(&args[1..])?)),
         Some("--version") | Some("-V") => {
             println!("ssh-connect {}", env!("CARGO_PKG_VERSION"));
             std::process::exit(0);
@@ -101,6 +121,52 @@ fn parse_ui_args(rest: &[String]) -> Result<ui::UiOptions> {
     Ok(opts)
 }
 
+fn parse_mcp_http_args(rest: &[String]) -> Result<mcp_http::McpHttpOptions> {
+    let mut opts = mcp_http::McpHttpOptions::default();
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--port" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--port needs a value"))?;
+                opts.port = v
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid port '{v}'"))?;
+            }
+            "--bind" | "--host" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--bind needs an address"))?;
+                opts.bind = parse_bind(v)?;
+            }
+            "--token" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--token needs a value"))?;
+                if v.is_empty() {
+                    anyhow::bail!("--token must not be empty");
+                }
+                opts.token = Some(v.clone());
+            }
+            "--tls-cert" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--tls-cert needs a path"))?;
+                opts.tls_cert = Some(std::path::PathBuf::from(v));
+            }
+            "--tls-key" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--tls-key needs a path"))?;
+                opts.tls_key = Some(std::path::PathBuf::from(v));
+            }
+            other => anyhow::bail!("unknown option '{other}'\n\n{USAGE}"),
+        }
+    }
+    Ok(opts)
+}
+
 fn install_panic_hook() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -121,9 +187,13 @@ async fn main() -> Result<()> {
         .init();
     install_panic_hook();
 
-    if let Mode::Ui(opts) = parse_args()? {
-        let rt = tokio::runtime::Handle::current();
-        return tokio::task::spawn_blocking(move || ui::run(rt, opts)).await?;
+    match parse_args()? {
+        Mode::Ui(opts) => {
+            let rt = tokio::runtime::Handle::current();
+            return tokio::task::spawn_blocking(move || ui::run(rt, opts)).await?;
+        }
+        Mode::McpHttp(opts) => return mcp_http::run(opts).await,
+        Mode::Mcp => {}
     }
 
     tracing::info!("Starting SSH-Connect MCP Server");
@@ -179,7 +249,7 @@ mod tests {
                 assert_eq!(opts.port, 8787);
                 assert!(!opts.open_browser);
             }
-            Mode::Mcp => panic!("expected ui mode"),
+            Mode::Mcp | Mode::McpHttp(_) => panic!("expected ui mode"),
         }
     }
 
@@ -192,7 +262,7 @@ mod tests {
                 assert_eq!(opts.port, 0);
                 assert!(opts.open_browser);
             }
-            Mode::Mcp => panic!("expected ui mode"),
+            Mode::Mcp | Mode::McpHttp(_) => panic!("expected ui mode"),
         }
     }
 
@@ -217,5 +287,82 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("unknown option"));
         assert!(msg.contains("--bind"));
+    }
+
+    #[test]
+    fn mcp_http_bind_port_token_and_tls_parse() {
+        let mode = parse_args_from(&args(&[
+            "mcp-http",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8443",
+            "--token",
+            "test-token-0123456789",
+            "--tls-cert",
+            "cert.pem",
+            "--tls-key",
+            "key.pem",
+        ]))
+        .unwrap();
+        match mode {
+            Mode::McpHttp(opts) => {
+                assert_eq!(opts.bind, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+                assert_eq!(opts.port, 8443);
+                assert_eq!(opts.token.as_deref(), Some("test-token-0123456789"));
+                assert_eq!(
+                    opts.tls_cert.as_deref(),
+                    Some(std::path::Path::new("cert.pem"))
+                );
+                assert_eq!(
+                    opts.tls_key.as_deref(),
+                    Some(std::path::Path::new("key.pem"))
+                );
+            }
+            Mode::Mcp | Mode::Ui(_) => panic!("expected mcp-http mode"),
+        }
+    }
+
+    #[test]
+    fn mcp_http_defaults_are_loopback_on_8080() {
+        let mode = parse_args_from(&args(&["mcp-http"])).unwrap();
+        match mode {
+            Mode::McpHttp(opts) => {
+                assert_eq!(opts.bind, IpAddr::V4(Ipv4Addr::LOCALHOST));
+                assert_eq!(opts.port, 8080);
+                assert!(opts.token.is_none());
+                assert!(opts.tls_cert.is_none());
+                assert!(opts.tls_key.is_none());
+            }
+            Mode::Mcp | Mode::Ui(_) => panic!("expected mcp-http mode"),
+        }
+    }
+
+    #[test]
+    fn mcp_http_rejects_ui_flag_and_empty_token() {
+        let err = match parse_args_from(&args(&["mcp-http", "--no-browser"])) {
+            Err(e) => e,
+            Ok(_) => panic!("expected --no-browser to be rejected"),
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unknown option"), "{msg}");
+        assert!(msg.contains("mcp-http"), "{msg}");
+
+        let err = match parse_args_from(&args(&["mcp-http", "--token"])) {
+            Err(e) => e,
+            Ok(_) => panic!("expected --token without a value to be rejected"),
+        };
+        assert!(format!("{err:#}").contains("--token needs a value"));
+
+        let err = match parse_args_from(&args(&["ui", "--token", "secret"])) {
+            Err(e) => e,
+            Ok(_) => panic!("ui must not accept --token"),
+        };
+        assert!(format!("{err:#}").contains("unknown option"));
+    }
+
+    #[test]
+    fn no_args_stays_stdio_for_a_pipe() {
+        assert!(matches!(parse_args_from(&[]), Ok(Mode::Mcp)));
     }
 }

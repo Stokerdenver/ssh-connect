@@ -4,6 +4,8 @@
 
 MCP server for SSH, Telnet, and serial. One binary. Passwords stay out of the chat.
 The process speaks MCP on stdin/stdout; clients start it for you.
+`ssh-connect mcp-http` is a separate command that serves the same MCP server
+over the network. `ssh-connect ui` is only the saved-hosts page.
 
 ## Install and run
 
@@ -78,7 +80,22 @@ ssh-connect ui --bind 0.0.0.0 --port 8787 --no-browser
 The page still requires the one-time token printed in the console, and it checks
 `Host` / `Origin`. Treat the token as a password — do not publish the port.
 Open it by IP (`http://192.168.x.x:8787/#token=…`); a DNS name is rejected so a
-rebinding site cannot impersonate the UI.
+rebinding site cannot impersonate the UI. `ui --bind` is still only that page.
+It does not speak MCP.
+
+To expose the MCP protocol on a TCP port, use the separate `mcp-http` command.
+Loopback may be plain HTTP. Any other address needs TLS:
+
+```sh
+ssh-connect mcp-http
+export SSHCONNECT_MCP_TOKEN="$(openssl rand -hex 32)"
+ssh-connect mcp-http --bind 0.0.0.0 --port 8080 \
+  --tls-cert cert.pem --tls-key key.pem
+```
+
+The default endpoint is `http://127.0.0.1:8080/mcp`. Token, TLS, and the client
+config (URL plus `Authorization: Bearer`) are in
+[MCP over the network](#mcp-over-the-network-streamable-http).
 
 Per-client setup (Claude Code, Codex, Zed, VS Code, OpenCode, Cline, …) is under
 [MCP clients](#mcp-clients).
@@ -100,8 +117,10 @@ start it again. There is no extra wrapper: reconnecting the broker is done in
 process, which is what actually keeps the MCP session.
 
 > Fork of [mixelpixx/SSH-Connect](https://github.com/mixelpixx/SSH-Connect) (MIT).
-> This fork adds a local web UI for saved hosts, keeps passwords out of the chat, and
-> fixes the security problems listed below. Everything else — all 38 tools, the skills
+> This fork adds a local web UI for saved hosts, an authenticated Streamable HTTP
+> listener (`ssh-connect mcp-http`), keeps passwords out of the chat, and
+> fixes the security problems listed below. The original speaks MCP only on
+> stdio and has no hosts page. Everything else — all 38 tools, the skills
 > and the agents — works as in the original.
 
 ## What this fork changes
@@ -126,6 +145,22 @@ check each one with **Test connection**.
   secrets but never display them.
 
 Details: [Saved hosts and the web UI](#saved-hosts-and-the-web-ui).
+
+### Network MCP (Streamable HTTP)
+
+The original server speaks MCP only on stdio: the client launches the binary.
+This fork adds `ssh-connect mcp-http`, a separate command that serves the same
+MCP server over Streamable HTTP so a client on another machine can connect.
+The listener requires a bearer token. Plain HTTP is accepted only on a loopback
+address; any other bind address refuses to start unless you pass a TLS
+certificate and key.
+
+`ssh-connect ui --bind` is unchanged. It is still only the saved-hosts page and
+its JSON API (`/api/state`, save, delete, test, settings). It does not speak
+MCP, even when `--bind 0.0.0.0` listens on every interface. Use `mcp-http` for
+the protocol.
+
+Details: [MCP over the network](#mcp-over-the-network-streamable-http).
 
 ### Security fixes
 
@@ -237,6 +272,122 @@ attached to every tagged release on the
 [Releases page](https://github.com/Stokerdenver/ssh-connect/releases/latest) (produced by
 the `release` GitHub Actions workflow).
 
+## MCP over the network (Streamable HTTP)
+
+`ssh-connect mcp-http` serves MCP on a TCP port using the current Streamable HTTP
+transport: one URL, and `POST` / `GET` / `DELETE` on `/mcp`. It is a separate
+command from `ssh-connect ui`. The hosts page and its `/api` JSON stay on `ui`.
+They do not speak MCP, including when `ui --bind 0.0.0.0` listens on every
+interface.
+
+You start this process yourself and leave it running. An MCP client does not
+launch the binary. That is the difference from stdio, where the client starts
+`ssh-connect` and speaks JSON-RPC on stdin/stdout, with no port and no token.
+
+stdio and `mcp-http` both join the per-user broker, so a stdio client and an
+HTTP client running as the same OS user share live SSH, Telnet, and serial
+sessions.
+
+### Start
+
+Loopback may use plain HTTP. The default listen address is `127.0.0.1` and the
+default port is `8080`. `ui` picks a free port instead, because an HTTP client
+is configured once and needs a stable URL:
+
+```sh
+ssh-connect mcp-http
+ssh-connect mcp-http --bind 127.0.0.1 --port 8080
+```
+
+If you omit the token, a random one is printed once on stderr. Set it yourself
+so the client config does not change on every start. Put it in the environment:
+a `--token` argument is visible in the process list.
+
+```sh
+export SSHCONNECT_MCP_TOKEN="$(openssl rand -hex 32)"
+ssh-connect mcp-http --bind 127.0.0.1 --port 8080
+```
+
+`--token` is the same secret when you cannot set the variable. `--host` is an
+alias of `--bind`.
+
+Any bind address that is not loopback (`127.0.0.1`, `::1`, and the rest of
+`127.0.0.0/8`) refuses to start unless you pass a certificate and an unencrypted
+PEM private key. The binary does not create a certificate. Point the flags at
+files you already have:
+
+```sh
+ssh-connect mcp-http \
+  --bind 0.0.0.0 --port 8080 \
+  --tls-cert /etc/ssh-connect/cert.pem \
+  --tls-key /etc/ssh-connect/key.pem
+```
+
+A certificate you issue yourself, for a LAN address, is enough. The key stays
+unencrypted. Example with OpenSSL:
+
+```sh
+umask 077
+openssl req -x509 -newkey rsa:2048 -sha256 -days 365 -nodes \
+  -keyout mcp-key.pem -out mcp-cert.pem \
+  -subj "/CN=ssh-connect" \
+  -addext "subjectAltName=IP:192.168.1.10,IP:127.0.0.1"
+export SSHCONNECT_MCP_TOKEN="$(openssl rand -hex 32)"
+ssh-connect mcp-http --bind 0.0.0.0 --port 8080 \
+  --tls-cert mcp-cert.pem --tls-key mcp-key.pem
+```
+
+The path is always `/mcp`:
+
+- loopback, no TLS: `http://127.0.0.1:8080/mcp`
+- TLS: `https://<ip>:8080/mcp`
+
+Use an IP address in the URL, or `localhost` on loopback. A DNS name is
+rejected. The server checks `Host` (and `Origin`, when a browser sends one) the
+same way the hosts page does, so a rebinding site cannot satisfy the check.
+
+### Client configuration
+
+The client needs the URL and a bearer token. It does not get a `command` to
+launch.
+
+```json
+{
+  "mcpServers": {
+    "ssh-connect": {
+      "type": "http",
+      "url": "https://192.168.1.10:8080/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_TOKEN"
+      }
+    }
+  }
+}
+```
+
+On loopback without TLS the URL is `http://127.0.0.1:8080/mcp`. The header name
+is `Authorization` and the value is `Bearer`, one space, then the token. The
+token is not accepted in the query string.
+
+VS Code uses the same shape under `servers` with `"type": "http"`. The stdio
+entries later in this README use `"command"` instead of `"url"` and `"headers"`.
+
+### Security
+
+The token is a password. Whoever has it can open SSH sessions and run commands
+as the user who started `ssh-connect`, including hosts whose passwords are
+already saved. Do not publish the port, and do not put the listener on a
+network you do not trust.
+
+- Prefer `SSHCONNECT_MCP_TOKEN`. `--token` is copied into the process list.
+- Plain HTTP exists only for loopback. `0.0.0.0`, `::`, and any other address
+  exit at startup when `--tls-cert` and `--tls-key` are missing. The two flags
+  are required together. The key is an unencrypted PEM (PKCS#8 or PKCS#1).
+- TLS uses the certificate and key you pass. There is no built-in self-signed
+  certificate.
+- The listener speaks HTTP/1.1. TLS ALPN advertises only `http/1.1`, so
+  clients fall back from HTTP/2.
+
 ## MCP clients
 
 Claude Code:
@@ -258,7 +409,9 @@ Or in an MCP settings file:
 ```
 
 The server speaks MCP over stdio; all logging goes to stderr (set `RUST_LOG=info` to see
-broker/role messages).
+broker/role messages). For a client on another machine, start `ssh-connect mcp-http`
+and use a URL plus `Authorization` instead of `command`. See
+[MCP over the network](#mcp-over-the-network-streamable-http).
 
 In the examples below, replace the path with the location of your binary. On Windows
 point at `ssh-connect.exe` and escape backslashes in JSON
@@ -432,6 +585,7 @@ button. By default the page listens on `127.0.0.1` (pass `--bind 0.0.0.0 --port 
 to listen on every interface) and every request needs the per-run token in the link
 printed to the console. On a non-loopback bind the token is a network password: do not
 publish the port, and open the page by IP — DNS names fail the `Host` check.
+That listener is still only this page. Network MCP is `ssh-connect mcp-http`.
 
 - Hosts live in `~/.ssh-connect/hosts.toml` (`%USERPROFILE%\.ssh-connect\hosts.toml`),
   never in the current directory. The server re-reads it on every call, so a host added

@@ -92,12 +92,18 @@ impl SshConnectServer {
         }
     }
 
+    /// Stop this process's broker listener and peer sessions.
+    /// The MCP session itself is not cancelled here.
+    pub(crate) fn shutdown_broker(&self) {
+        self.broker_cancel.cancel();
+    }
+
     /// Elect a broker role and build the server the stdio session will serve.
     pub async fn bootstrap() -> Self {
         Self::bootstrap_at(broker::default_endpoint()).await
     }
 
-    async fn bootstrap_at(endpoint: BrokerEndpoint) -> Self {
+    pub(crate) async fn bootstrap_at(endpoint: BrokerEndpoint) -> Self {
         let server = Self::new(endpoint.clone());
         server.spawn_owner_lost_supervisor();
         server.apply_election(broker::elect(&endpoint).await).await;
