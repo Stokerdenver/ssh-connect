@@ -64,6 +64,11 @@ impl ConnectionPool {
     pub async fn remove(&self, id: &str) -> bool {
         self.inner.lock().await.remove(id).is_some()
     }
+
+    #[cfg(test)]
+    pub(crate) fn shares_map_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
 }
 
 /// Execute a command on a live SSH handle and return (exit_code, stdout, stderr).

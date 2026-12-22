@@ -1,13 +1,8 @@
 use std::sync::Arc;
 
 use rmcp::{
-    ServerHandler,
-    handler::server::router::tool::ToolRouter,
-    handler::server::tool::ToolCallContext,
-    model::*,
-    service::RequestContext,
-    tool_handler,
-    RoleServer,
+    handler::server::router::tool::ToolRouter, handler::server::tool::ToolCallContext, model::*,
+    service::RequestContext, tool_handler, RoleServer, ServerHandler,
 };
 
 use crate::broker::{self, BrokerEndpoint, Election};
@@ -98,7 +93,15 @@ impl SshConnectServer {
         self.broker_cancel.cancel();
     }
 
+    /// Independent MCP server: own connection pool and session registry, no
+    /// broker socket or named pipe. This is the default for stdio and for
+    /// each Streamable HTTP session.
+    pub fn standalone() -> Self {
+        Self::new(BrokerEndpoint::Disabled)
+    }
+
     /// Elect a broker role and build the server the stdio session will serve.
+    /// Used only when `--broker` / `SSHCONNECT_BROKER` is set.
     pub async fn bootstrap() -> Self {
         Self::bootstrap_at(broker::default_endpoint()).await
     }
@@ -106,7 +109,17 @@ impl SshConnectServer {
     pub(crate) async fn bootstrap_at(endpoint: BrokerEndpoint) -> Self {
         let server = Self::new(endpoint.clone());
         server.spawn_owner_lost_supervisor();
-        server.apply_election(broker::elect(&endpoint).await).await;
+        let election =
+            match tokio::time::timeout(broker::ELECTION_TIMEOUT, broker::elect(&endpoint)).await {
+                Ok(election) => election,
+                Err(_) => {
+                    broker::notice(
+                    "broker election timed out; running standalone so this MCP session can start.",
+                );
+                    Election::OwnerLocal
+                }
+            };
+        server.apply_election(election).await;
         server
     }
 
@@ -218,7 +231,21 @@ impl SshConnectServer {
             broker::notice(
                 "broker owner disconnected; re-electing. Sessions that lived in the old owner are closed.",
             );
-            self.apply_election(broker::elect(&self.endpoint).await).await;
+            let election = match tokio::time::timeout(
+                broker::ELECTION_TIMEOUT,
+                broker::elect(&self.endpoint),
+            )
+            .await
+            {
+                Ok(election) => election,
+                Err(_) => {
+                    broker::notice(
+                            "broker re-election timed out; running standalone so this MCP session stays up.",
+                        );
+                    Election::OwnerLocal
+                }
+            };
+            self.apply_election(election).await;
         }
     }
 
@@ -230,9 +257,10 @@ impl SshConnectServer {
         let name = request.name.to_string();
         // A panic inside a tool used to abort the process in release builds
         // (`panic = "abort"`), which the MCP client shows as a dead server.
-        let fut = std::panic::AssertUnwindSafe(self.tool_router.call(ToolCallContext::new(
-            self, request, context,
-        )));
+        let fut = std::panic::AssertUnwindSafe(
+            self.tool_router
+                .call(ToolCallContext::new(self, request, context)),
+        );
         match futures_util::FutureExt::catch_unwind(fut).await {
             Ok(result) => result,
             Err(payload) => {
@@ -373,7 +401,9 @@ mod tests {
         assert!(!is_broker_disconnect(&rmcp::ServiceError::McpError(
             ErrorData::internal_error("tool failed", None),
         )));
-        assert!(!is_broker_disconnect(&rmcp::ServiceError::UnexpectedResponse));
+        assert!(!is_broker_disconnect(
+            &rmcp::ServiceError::UnexpectedResponse
+        ));
     }
 
     async fn is_owner(server: &SshConnectServer) -> bool {
@@ -439,5 +469,145 @@ mod tests {
         proxy.broker_cancel.cancel();
         third.broker_cancel.cancel();
         let _ = std::fs::remove_file(&path);
+    }
+
+    struct DummyTransport;
+
+    #[async_trait::async_trait]
+    impl crate::transport::Transport for DummyTransport {
+        async fn write_all(&mut self, _data: &[u8]) -> crate::error::ToolResult<()> {
+            Ok(())
+        }
+
+        async fn read_chunk(
+            &mut self,
+            _timeout: std::time::Duration,
+        ) -> crate::error::ToolResult<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        async fn close(&mut self) -> crate::error::ToolResult<()> {
+            Ok(())
+        }
+
+        fn protocol(&self) -> crate::transport::Protocol {
+            crate::transport::Protocol::Telnet
+        }
+    }
+
+    fn dummy_session(name: &str) -> crate::transport::Session {
+        crate::transport::Session::new(
+            name.to_string(),
+            "127.0.0.1:9".to_string(),
+            regex::Regex::new(crate::transport::DEFAULT_PROMPT).expect("prompt"),
+            Box::new(DummyTransport),
+        )
+    }
+
+    #[tokio::test]
+    async fn concurrent_standalone_instances_keep_isolated_state() {
+        let servers: Vec<_> = (0..4).map(|_| SshConnectServer::standalone()).collect();
+        for server in &servers {
+            assert!(is_owner(server).await, "standalone is always a local owner");
+        }
+
+        let started = std::time::Instant::now();
+        let mut joins = Vec::new();
+        for (i, server) in servers.iter().cloned().enumerate() {
+            joins.push(tokio::spawn(async move {
+                server
+                    .sessions
+                    .insert(dummy_session("shared-name"))
+                    .await
+                    .unwrap_or_else(|e| panic!("instance {i} insert failed: {e}"));
+                server.sessions.list().await
+            }));
+        }
+        for join in joins {
+            let listed = join.await.expect("task");
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].name, "shared-name");
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "standalone startup and session insert must not wait on a broker"
+        );
+
+        servers[0]
+            .sessions
+            .remove("shared-name")
+            .await
+            .expect("disconnect on one instance");
+        assert!(servers[0].sessions.list().await.is_empty());
+        for server in &servers[1..] {
+            let listed = server.sessions.list().await;
+            assert_eq!(listed.len(), 1, "other instances keep their own session");
+            assert_eq!(listed[0].name, "shared-name");
+        }
+
+        let again = servers[0]
+            .sessions
+            .insert(dummy_session("shared-name"))
+            .await;
+        assert!(
+            again.is_ok(),
+            "the disconnected instance can reuse the name"
+        );
+        let collision = servers[1]
+            .sessions
+            .insert(dummy_session("shared-name"))
+            .await;
+        assert!(
+            collision.is_err(),
+            "SessionExists stays inside one instance, not across instances"
+        );
+    }
+
+    #[tokio::test]
+    async fn standalone_instances_do_not_share_connection_pools() {
+        let a = SshConnectServer::standalone();
+        let b = SshConnectServer::standalone();
+        let clone = a.clone();
+        assert!(
+            a.pool.shares_map_with(&clone.pool),
+            "clones of one server share the pool, as HTTP --broker does"
+        );
+        assert!(
+            !a.pool.shares_map_with(&b.pool),
+            "a second standalone process must not share the first pool"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_standalone_stdio_initialize_is_fast() {
+        use rmcp::ServiceExt;
+
+        async fn initialize_one() -> String {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let server = SshConnectServer::standalone();
+            tokio::spawn(async move {
+                if let Ok(running) = server.serve(server_io).await {
+                    let _ = running.waiting().await;
+                }
+            });
+            let client = ().serve(client_io).await.expect("client handshake");
+            let name = client
+                .peer_info()
+                .map(|info| info.server_info.name.to_string())
+                .unwrap_or_default();
+            let _ = client.cancel().await;
+            name
+        }
+
+        let started = std::time::Instant::now();
+        let (a, b, c) = tokio::join!(initialize_one(), initialize_one(), initialize_one());
+        assert_eq!(a, "ssh-connect");
+        assert_eq!(b, "ssh-connect");
+        assert_eq!(c, "ssh-connect");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "parallel standalone initialize took {:?}",
+            started.elapsed()
+        );
     }
 }

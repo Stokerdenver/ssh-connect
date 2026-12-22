@@ -51,6 +51,8 @@ pub struct McpHttpOptions {
     pub token: Option<String>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    /// `--broker`. Default is isolated HTTP sessions with no stdio broker.
+    pub broker: bool,
 }
 
 impl Default for McpHttpOptions {
@@ -61,8 +63,18 @@ impl Default for McpHttpOptions {
             token: None,
             tls_cert: None,
             tls_key: None,
+            broker: false,
         }
     }
+}
+
+/// How Streamable HTTP sessions obtain an [`SshConnectServer`].
+#[derive(Clone)]
+pub enum HttpSessions {
+    /// Each HTTP MCP session gets its own pool and session registry.
+    Isolated,
+    /// Legacy shared state, used only with `--broker`.
+    Shared(SshConnectServer),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,29 +234,39 @@ pub fn gate_request(
 
 /// Listen and serve until `cancel` fires (Ctrl+C in [`run`]).
 pub async fn run(opts: McpHttpOptions) -> anyhow::Result<()> {
+    let broker = opts.broker;
     let prepared = prepare(opts)?;
     let tls = load_tls(&prepared.security)?;
     let listen = SocketAddr::new(prepared.bind, prepared.port);
     let listener = TcpListener::bind(listen)
         .await
         .map_err(|e| anyhow::anyhow!("cannot listen on {listen}: {e}"))?;
-    let server = SshConnectServer::bootstrap().await;
-    let shutdown = server.clone();
+    let sessions = if broker {
+        HttpSessions::Shared(SshConnectServer::bootstrap().await)
+    } else {
+        HttpSessions::Isolated
+    };
+    let shutdown = match &sessions {
+        HttpSessions::Shared(server) => Some(server.clone()),
+        HttpSessions::Isolated => None,
+    };
     let cancel = CancellationToken::new();
     let ctrl_c = cancel.clone();
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
         ctrl_c.cancel();
     });
-    let result = serve_on(listener, prepared, server, tls, cancel).await;
-    shutdown.shutdown_broker();
+    let result = serve_on(listener, prepared, sessions, tls, cancel).await;
+    if let Some(server) = shutdown {
+        server.shutdown_broker();
+    }
     result
 }
 
 pub async fn serve_on(
     listener: TcpListener,
     prepared: Prepared,
-    server: SshConnectServer,
+    sessions: HttpSessions,
     tls: Option<Arc<rustls::ServerConfig>>,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
@@ -253,7 +275,7 @@ pub async fn serve_on(
         .map_err(|e| anyhow::anyhow!("no TCP listen address: {e}"))?;
     print_banner(&prepared, addr);
 
-    let mcp = mcp_service(server, prepared.bind, cancel.clone());
+    let mcp = mcp_service(sessions, prepared.bind, cancel.clone());
     let guarded = Guarded {
         inner: mcp,
         bind: prepared.bind,
@@ -288,13 +310,14 @@ pub async fn serve_on(
 }
 
 fn mcp_service(
-    server: SshConnectServer,
+    sessions: HttpSessions,
     bind: IpAddr,
     cancel: CancellationToken,
 ) -> StreamableHttpService<SshConnectServer, LocalSessionManager> {
-    // One server for every HTTP session. Sessions in this process share the
-    // connection pools, and broker election is the same as stdio: another
-    // ssh-connect process of the same OS user can own the live sessions.
+    // rmcp calls the factory once per HTTP MCP session. Isolated mode gives
+    // each session its own ConnectionPool and SessionManager, so two clients
+    // can `connect` the same session name without SessionExists collisions.
+    // Shared mode is the opt-in `--broker` path.
     let mut config = StreamableHttpServerConfig::default().with_cancellation_token(cancel);
     let hosts = rmcp_allowed_hosts(bind);
     if hosts.is_empty() {
@@ -304,12 +327,18 @@ fn mcp_service(
     } else {
         config = config.with_allowed_hosts(hosts);
     }
-    let shared = server;
-    StreamableHttpService::new(
-        move || Ok(shared.clone()),
-        Arc::new(LocalSessionManager::default()),
-        config,
-    )
+    match sessions {
+        HttpSessions::Isolated => StreamableHttpService::new(
+            || Ok(SshConnectServer::standalone()),
+            Arc::new(LocalSessionManager::default()),
+            config,
+        ),
+        HttpSessions::Shared(server) => StreamableHttpService::new(
+            move || Ok(server.clone()),
+            Arc::new(LocalSessionManager::default()),
+            config,
+        ),
+    }
 }
 
 /// Hosts rmcp itself will accept. Empty means "disable rmcp's list" — only
@@ -870,9 +899,6 @@ mod tests {
 
     #[tokio::test]
     async fn streamable_http_rejects_bad_auth_and_serves_initialize() {
-        let (endpoint, endpoint_path) = private_endpoint();
-        let server = SshConnectServer::bootstrap_at(endpoint).await;
-        let shutdown = server.clone();
         let token = "test-token-0123456789";
         let prepared = prepare_with_env(
             McpHttpOptions {
@@ -881,6 +907,7 @@ mod tests {
                 token: Some(token.to_string()),
                 tls_cert: None,
                 tls_key: None,
+                broker: false,
             },
             None,
         )
@@ -889,10 +916,16 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let cancel = CancellationToken::new();
         let cancel_serve = cancel.clone();
-        let serve =
-            tokio::spawn(
-                async move { serve_on(listener, prepared, server, None, cancel_serve).await },
-            );
+        let serve = tokio::spawn(async move {
+            serve_on(
+                listener,
+                prepared,
+                HttpSessions::Isolated,
+                None,
+                cancel_serve,
+            )
+            .await
+        });
 
         let missing = exchange(
             addr,
@@ -969,42 +1002,229 @@ mod tests {
         );
 
         cancel.cancel();
-        shutdown.shutdown_broker();
         serve.await.unwrap().unwrap();
-        if let Some(path) = endpoint_path {
-            let _ = std::fs::remove_file(path);
-        }
     }
 
-    fn private_endpoint() -> (crate::broker::BrokerEndpoint, Option<std::path::PathBuf>) {
-        let name = format!(
-            "ssh-connect-mcp-http-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        );
-        #[cfg(unix)]
-        {
-            let path = std::env::temp_dir().join(format!("{name}.sock"));
-            (
-                crate::broker::BrokerEndpoint::Unix(path.clone()),
-                Some(path),
-            )
-        }
-        #[cfg(windows)]
-        {
-            (
-                crate::broker::BrokerEndpoint::Pipe(format!(r"\\.\pipe\{name}")),
+    #[tokio::test]
+    async fn concurrent_http_sessions_are_isolated_and_call_tools() {
+        let token = "test-token-0123456789";
+        let prepared = prepare_with_env(
+            McpHttpOptions {
+                bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port: 0,
+                token: Some(token.to_string()),
+                tls_cert: None,
+                tls_key: None,
+                broker: false,
+            },
+            None,
+        )
+        .unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_serve = cancel.clone();
+        let serve = tokio::spawn(async move {
+            serve_on(
+                listener,
+                prepared,
+                HttpSessions::Isolated,
                 None,
+                cancel_serve,
             )
+            .await
+        });
+
+        let (telnet_port, telnet_cancel) = spawn_hold_tcp().await;
+        let auth = format!("Bearer {token}");
+
+        let session_a = init_http_session(addr, &auth, "client-a").await;
+        let session_b = init_http_session(addr, &auth, "client-b").await;
+        assert_ne!(
+            session_a, session_b,
+            "each client must get its own HTTP session"
+        );
+
+        let connect_body = |id: u64| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "connect",
+                    "arguments": {
+                        "name": "sw1",
+                        "protocol": "telnet",
+                        "host": "127.0.0.1",
+                        "port": telnet_port
+                    }
+                }
+            })
+            .to_string()
+        };
+
+        let connect_a_body = connect_body(2);
+        let connect_b_body = connect_body(2);
+        let (connect_a, connect_b) = tokio::join!(
+            http_rpc(addr, &auth, Some(&session_a), &connect_a_body),
+            http_rpc(addr, &auth, Some(&session_b), &connect_b_body),
+        );
+        assert!(
+            connect_a.contains("connected") && connect_a.contains("sw1"),
+            "session A connect failed:\n{connect_a}"
+        );
+        assert!(
+            connect_b.contains("connected") && connect_b.contains("sw1"),
+            "session B connect failed:\n{connect_b}"
+        );
+        assert!(
+            !connect_a.to_ascii_lowercase().contains("already open")
+                && !connect_b.to_ascii_lowercase().contains("already open"),
+            "independent HTTP sessions must not collide on SessionExists:\nA:{connect_a}\nB:{connect_b}"
+        );
+
+        let list_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "list_sessions", "arguments": {} }
+        })
+        .to_string();
+        let (list_a, list_b) = tokio::join!(
+            http_rpc(addr, &auth, Some(&session_a), &list_body),
+            http_rpc(addr, &auth, Some(&session_b), &list_body),
+        );
+        assert!(
+            list_a.contains("sw1"),
+            "session A lost its session:\n{list_a}"
+        );
+        assert!(
+            list_b.contains("sw1"),
+            "session B lost its session:\n{list_b}"
+        );
+
+        let disconnect = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "disconnect", "arguments": { "session": "sw1" } }
+        })
+        .to_string();
+        let disconnected = http_rpc(addr, &auth, Some(&session_a), &disconnect).await;
+        assert!(
+            disconnected.contains("disconnected"),
+            "session A disconnect failed:\n{disconnected}"
+        );
+
+        let list_a = http_rpc(addr, &auth, Some(&session_a), &list_body).await;
+        let list_b = http_rpc(addr, &auth, Some(&session_b), &list_body).await;
+        assert!(
+            !list_a.contains("sw1"),
+            "session A should be empty after its own disconnect:\n{list_a}"
+        );
+        assert!(
+            list_b.contains("sw1"),
+            "disconnect in session A must not close session B:\n{list_b}"
+        );
+
+        telnet_cancel.cancel();
+        cancel.cancel();
+        serve.await.unwrap().unwrap();
+    }
+
+    async fn spawn_hold_tcp() -> (u16, CancellationToken) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    accepted = listener.accept() => {
+                        if let Ok((stream, _)) = accepted {
+                            tokio::spawn(async move {
+                                let _hold = stream;
+                                std::future::pending::<()>().await;
+                            });
+                        }
+                    }
+                }
+            }
+        });
+        (port, cancel)
+    }
+
+    async fn init_http_session(addr: SocketAddr, auth: &str, client_name: &str) -> String {
+        let init = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": client_name, "version": "0.0.0"}
+            }
+        })
+        .to_string();
+        let response = exchange_full(
+            addr,
+            &request_with_session(addr, "POST", "/mcp", Some(auth), None, &init),
+        )
+        .await;
+        assert_eq!(status_of(&response), Some(200), "{response}");
+        assert!(
+            response.contains("ssh-connect"),
+            "initialize did not name this server:\n{response}"
+        );
+        let session = header_value(&response, "mcp-session-id")
+            .unwrap_or_else(|| panic!("initialize did not return mcp-session-id:\n{response}"));
+        let initialized = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        })
+        .to_string();
+        let note = exchange_full(
+            addr,
+            &request_with_session(
+                addr,
+                "POST",
+                "/mcp",
+                Some(auth),
+                Some(&session),
+                &initialized,
+            ),
+        )
+        .await;
+        let code = status_of(&note);
+        assert!(
+            matches!(code, Some(200) | Some(202)),
+            "initialized notification failed ({code:?}):\n{note}"
+        );
+        session
+    }
+
+    async fn http_rpc(addr: SocketAddr, auth: &str, session: Option<&str>, body: &str) -> String {
+        exchange_full(
+            addr,
+            &request_with_session(addr, "POST", "/mcp", Some(auth), session, body),
+        )
+        .await
+    }
+
+    fn header_value(resp: &str, name: &str) -> Option<String> {
+        for line in resp.lines() {
+            if line.is_empty() {
+                break;
+            }
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            if key.eq_ignore_ascii_case(name) {
+                return Some(value.trim().to_string());
+            }
         }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = name;
-            (crate::broker::BrokerEndpoint::Local, None)
-        }
+        None
     }
 
     fn request(
@@ -1024,6 +1244,28 @@ mod tests {
         auth: Option<&str>,
         body: &str,
     ) -> String {
+        request_with_host_and_session(host, method, path, auth, None, body)
+    }
+
+    fn request_with_session(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        auth: Option<&str>,
+        session: Option<&str>,
+        body: &str,
+    ) -> String {
+        request_with_host_and_session(&addr.to_string(), method, path, auth, session, body)
+    }
+
+    fn request_with_host_and_session(
+        host: &str,
+        method: &str,
+        path: &str,
+        auth: Option<&str>,
+        session: Option<&str>,
+        body: &str,
+    ) -> String {
         let mut headers = format!(
             "{method} {path} HTTP/1.1\r\n\
              Host: {host}\r\n\
@@ -1038,9 +1280,47 @@ mod tests {
             headers.push_str(auth);
             headers.push_str("\r\n");
         }
+        if let Some(session) = session {
+            headers.push_str("Mcp-Session-Id: ");
+            headers.push_str(session);
+            headers.push_str("\r\n");
+        }
         headers.push_str("\r\n");
         headers.push_str(body);
         headers
+    }
+
+    async fn exchange_full(addr: SocketAddr, req: &str) -> String {
+        let mut last = String::new();
+        for _ in 0..40 {
+            match TcpStream::connect(addr).await {
+                Ok(mut stream) => {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    stream.write_all(req.as_bytes()).await.unwrap();
+                    let mut buf = Vec::new();
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                        let mut tmp = [0u8; 4096];
+                        loop {
+                            match stream.read(&mut tmp).await {
+                                Ok(0) => break,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                Err(_) => break,
+                            }
+                            if buf.len() > 256 * 1024 {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+                    return String::from_utf8_lossy(&buf).into_owned();
+                }
+                Err(e) => {
+                    last = e.to_string();
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+        }
+        panic!("connect {addr} failed: {last}");
     }
 
     async fn exchange(addr: SocketAddr, req: &str) -> String {
@@ -1140,9 +1420,6 @@ mod tests {
         let security = transport_security(bind, Some(&cert_path), Some(&key_path)).unwrap();
         let tls = load_tls(&security).unwrap().expect("tls config");
 
-        let (endpoint, endpoint_path) = private_endpoint();
-        let server = SshConnectServer::bootstrap_at(endpoint).await;
-        let shutdown = server.clone();
         let prepared = Prepared {
             bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,
@@ -1155,7 +1432,14 @@ mod tests {
         let cancel = CancellationToken::new();
         let cancel_serve = cancel.clone();
         let serve = tokio::spawn(async move {
-            serve_on(listener, prepared, server, Some(tls), cancel_serve).await
+            serve_on(
+                listener,
+                prepared,
+                HttpSessions::Isolated,
+                Some(tls),
+                cancel_serve,
+            )
+            .await
         });
 
         let req = request(addr, "POST", "/mcp", None, "{}");
@@ -1164,11 +1448,7 @@ mod tests {
         assert!(resp.contains("unauthorized"), "{resp}");
 
         cancel.cancel();
-        shutdown.shutdown_broker();
         serve.await.unwrap().unwrap();
-        if let Some(path) = endpoint_path {
-            let _ = std::fs::remove_file(path);
-        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
