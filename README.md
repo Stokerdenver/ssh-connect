@@ -106,15 +106,20 @@ A tool error, a dropped SSH session, or a panic inside a tool does not exit the
 process: the tool result is an error and the stdio session stays up. Release
 builds unwind panics instead of aborting.
 
-Several clients share one broker. The first process is the owner and holds the
-live sessions. If that process exits, the others notice, elect a new owner, and
-keep their own stdio sessions — you should not have to click reconnect on those
-clients. Sessions that lived in the old owner are closed; open them again.
+By default each stdio process is standalone: its own connection pool and session
+registry, and a fast MCP `initialize`. Two chats in the same app (Zed, Codex,
+and similar) can each start `ssh-connect` on the same computer. They do not
+share sessions, and they do not wait on a cross-process broker.
+
+Pass `--broker` (or set `SSHCONNECT_BROKER=1`) only when you want the legacy
+shared broker, for example to share a serial/COM port. `--standalone` and
+`--no-broker` force the default. If that optional broker's owner exits, the
+other `--broker` processes elect a new owner and keep their stdio sessions.
+Sessions that lived in the old owner are closed.
 
 This process itself still exits when *its* client closes stdin, or when the OS
 kills it. Nothing inside the binary can survive `SIGKILL`; that client has to
-start it again. There is no extra wrapper: reconnecting the broker is done in
-process, which is what actually keeps the MCP session.
+start it again.
 
 > Fork of [mixelpixx/SSH-Connect](https://github.com/mixelpixx/SSH-Connect) (MIT).
 > This fork adds a local web UI for saved hosts, an authenticated Streamable HTTP
@@ -192,8 +197,8 @@ two kinds of work:
   transfer uses SFTP; trust-on-first-use host-key checking is on by default.
 - **Interactive console** — prompt-aware management of switches, routers, and consoles
   over SSH (PTY), Telnet, and Serial, with pagination handling, enable/login flows, and
-  fleet commands. A broker (Windows named pipe / Unix domain socket) lets multiple MCP
-  clients share one set of live sessions and serial ports.
+  fleet commands. By default each MCP client gets its own process and sessions.
+  `--broker` is optional sharing of live sessions and serial ports.
 
 Built on the `rmcp` MCP SDK. SSH is pure Rust via `russh` (no OpenSSL/C dependency).
 
@@ -208,8 +213,8 @@ toolchain required to run them.
 | Linux/VPS administration with exit codes | server-ops | `ssh_connect` | `ssh_exec`, `vps_*`, `ubuntu_*` |
 | Switches, routers, consoles, serial | interactive console | `connect` | `run_command`, `enable`, `login`, etc. |
 
-Both families run in one process and share the broker, so a session opened by one MCP
-client is usable from another.
+Both families run in one process. By default that process belongs to one MCP
+client.
 
 ## Tools
 
@@ -284,9 +289,11 @@ You start this process yourself and leave it running. An MCP client does not
 launch the binary. That is the difference from stdio, where the client starts
 `ssh-connect` and speaks JSON-RPC on stdin/stdout, with no port and no token.
 
-stdio and `mcp-http` both join the per-user broker, so a stdio client and an
-HTTP client running as the same OS user share live SSH, Telnet, and serial
-sessions.
+By default `mcp-http` does not join the stdio broker. Each HTTP MCP session
+gets its own connection pool and session registry, so two HTTP clients can
+`connect` the same session name and disconnect independently. Pass `--broker`
+only if you want those HTTP sessions to share state and join the optional
+stdio broker.
 
 ### Start
 
@@ -408,16 +415,17 @@ Or in an MCP settings file:
 }
 ```
 
-The server speaks MCP over stdio; all logging goes to stderr (set `RUST_LOG=info` to see
-broker/role messages). For a client on another machine, start `ssh-connect mcp-http`
+The server speaks MCP over stdio; all logging goes to stderr (set `RUST_LOG=info`).
+For a client on another machine, start `ssh-connect mcp-http`
 and use a URL plus `Authorization` instead of `command`. See
 [MCP over the network](#mcp-over-the-network-streamable-http).
 
 In the examples below, replace the path with the location of your binary. On Windows
 point at `ssh-connect.exe` and escape backslashes in JSON
-(`"C:\\Tools\\ssh-connect\\ssh-connect.exe"`) or use forward slashes. Thanks to the
-broker, several clients (say, VS Code and OpenCode) can run at once and share the same
-live sessions.
+(`"C:\\Tools\\ssh-connect\\ssh-connect.exe"`) or use forward slashes. Several
+clients (say, VS Code and OpenCode, or two chats in Zed / Codex) can run at
+once: each default `ssh-connect` process is independent. Use `"args": ["--broker"]`
+only when those clients must share one serial port or the same live sessions.
 
 ### Zed
 
@@ -663,15 +671,23 @@ Every new PowerShell window then opens the UI with `sshui`.
   RSA identities are signed with the strongest hash the server advertises, so agent auth
   also works against OpenSSH 8.8+, which rejects SHA-1 `ssh-rsa`.
 
-## Broker (multi-instance session sharing)
+## Multi-session stdio and the optional broker
 
-The first instance becomes the owner of a per-machine rendezvous endpoint — a named
-pipe (`\\.\pipe\ssh-connect-broker-v1`) on Windows, or a Unix domain socket under
-`$XDG_RUNTIME_DIR` (falling back to the temp dir) on Linux/macOS — and holds the live
-connections and COM ports. Later instances act as proxies that forward `tools/call` to
-the owner, so a session opened in one client is usable from another and two clients
-cannot collide on the same serial port. Tool schemas are served locally by every
-instance. On a platform with neither transport, each instance is a standalone owner.
+Default `ssh-connect` is standalone. Each MCP client starts its own process with
+its own `ConnectionPool` and `SessionManager`. Parallel chats on one computer
+do not contend for a named pipe or Unix socket, and `initialize` does not wait
+on another process.
+
+`--broker` (or `SSHCONNECT_BROKER=1`) restores the shared broker. The first
+`--broker` instance becomes the owner of a per-machine rendezvous endpoint — a
+named pipe (`\\.\pipe\ssh-connect-broker-v1`) on Windows, or a Unix domain
+socket under `$XDG_RUNTIME_DIR` (falling back to the temp dir) on Linux/macOS —
+and holds the live connections and COM ports. Later `--broker` instances act as
+proxies that forward `tools/call` to the owner, so a session opened in one
+client is usable from another and two clients cannot collide on the same serial
+port. Tool schemas are served locally by every instance. Handshake and election
+time out instead of hanging. On a platform with neither transport, each
+instance is a standalone owner.
 
 Before attaching as a proxy, an instance checks that the endpoint is served by the same
 OS user (Windows: the pipe server's token SID; Unix: `SO_PEERCRED`), so another account
@@ -680,9 +696,7 @@ cannot squat the well-known name and receive forwarded tool calls.
 If the owner process exits, each proxy notices the dropped link and elects again
 without leaving its stdio session, so those MCP clients stay connected. One of them
 becomes the new owner (or attaches to one that already did). Live SSH/serial sessions
-were in the old process and are gone — open them again. A newly started instance
-still elects correctly and clears a stale socket. The process that the exiting
-client had spawned still ends with that client; only the peers survive in place.
+were in the old process and are gone — open them again.
 
 ## Tests
 
@@ -692,8 +706,10 @@ cargo test --bin ssh-connect
 
 Unit tests cover the telnet IAC parser, prompt/ANSI output handling, the host inventory,
 `ssh -G` alias resolution, serial-port probing, the legacy SSH algorithm set, UI bind
-checks, and OS-specific UI copy. Broker election is checked in-process: a proxy
-becomes the owner when the previous owner exits, and a later instance attaches to it.
+checks, and OS-specific UI copy. Standalone instances are checked in parallel
+(isolated sessions, fast `initialize`). Streamable HTTP is checked end to end
+with two concurrent sessions. Optional broker election is still checked
+in-process: a proxy becomes the owner when the previous owner exits.
 
 ## License
 

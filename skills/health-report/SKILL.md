@@ -17,8 +17,8 @@ same look, same sections, same scoring logic, every time.
 ## Orchestration (main conversation does this)
 
 1. **Resolve the target.** Device name + how to reach it (serial port / SSH/Telnet
-   host, credentials). If a SSH-Connect session is already open to it, the agent will
-   reuse it — sessions are shared via the broker.
+   host, credentials). If a SSH-Connect session is already open to it in this
+   process, the agent will reuse it.
 2. **Find the baseline.** Newest `reports/<HOST>-health-*.json` for this hostname
    (match loosely on the device's short name). If found → delta mode; pass its path.
 3. **Spawn ONE general-purpose agent** with a prompt containing, verbatim:

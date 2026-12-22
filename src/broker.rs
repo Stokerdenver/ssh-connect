@@ -1,8 +1,11 @@
-//! Single-owner broker so multiple `ssh-connect` instances (one spawned per MCP
-//! client) cooperate instead of fighting over exclusive resources like a serial
-//! port.
+//! Optional single-owner broker so multiple `ssh-connect --broker` instances
+//! can share exclusive resources like a serial port.
 //!
-//! On startup each instance tries to own a per-machine rendezvous endpoint:
+//! Default stdio and `mcp-http` runs are standalone: each process keeps its
+//! own sessions and never opens this endpoint. Pass `--broker` (or set
+//! `SSHCONNECT_BROKER=1`) to opt in.
+//!
+//! On startup each broker instance tries to own a per-machine rendezvous endpoint:
 //! - **Windows:** a named pipe (`\\.\pipe\ssh-connect-broker-v1`).
 //! - **Unix (Linux/macOS):** a Unix domain socket under `$XDG_RUNTIME_DIR`
 //!   (falling back to the temp dir), e.g. `ssh-connect-broker-v1.sock`.
@@ -28,10 +31,19 @@ use crate::server::SshConnectServer;
 #[cfg(windows)]
 pub const DEFAULT_PIPE: &str = r"\\.\pipe\ssh-connect-broker-v1";
 
+/// Handshake with a live owner must finish quickly. A hung owner used to
+/// stall every later MCP client on the machine.
+pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whole election, including attach retries. Startup must not block forever.
+pub const ELECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
 /// Where this process campaigns for ownership. Tests pass a private endpoint
 /// so they do not collide with a broker on the machine.
 #[derive(Clone, Debug)]
 pub enum BrokerEndpoint {
+    /// Standalone process: do not bind or attach.
+    Disabled,
     #[cfg(unix)]
     Unix(std::path::PathBuf),
     #[cfg(windows)]
@@ -97,6 +109,7 @@ pub(crate) fn notice(msg: &str) {
 
 pub async fn elect(endpoint: &BrokerEndpoint) -> Election {
     match endpoint {
+        BrokerEndpoint::Disabled => Election::OwnerLocal,
         #[cfg(unix)]
         BrokerEndpoint::Unix(path) => elect_unix(path).await,
         #[cfg(windows)]
@@ -123,8 +136,8 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
     use rmcp::ServiceExt;
-    match ().serve(stream).await {
-        Ok(running) => {
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, ().serve(stream)).await {
+        Ok(Ok(running)) => {
             let peer = running.peer().clone();
             let (tx, rx) = tokio::sync::oneshot::channel();
             tokio::spawn(async move {
@@ -133,8 +146,15 @@ where
             });
             Some(ProxyLink { peer, closed: rx })
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             tracing::warn!(error = %e, "ssh-connect: proxy handshake to owner failed");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(
+                timeout_ms = HANDSHAKE_TIMEOUT.as_millis() as u64,
+                "ssh-connect: proxy handshake to owner timed out"
+            );
             None
         }
     }
@@ -152,7 +172,10 @@ async fn elect_pipe(name: &str) -> Election {
         .create(name)
     {
         Ok(server) => {
-            tracing::info!(pipe = name, "ssh-connect: BROKER OWNER (holds devices, serves peers)");
+            tracing::info!(
+                pipe = name,
+                "ssh-connect: BROKER OWNER (holds devices, serves peers)"
+            );
             Election::Owner(OwnerListener {
                 name: name.to_string(),
                 server,
@@ -173,14 +196,18 @@ async fn elect_pipe(name: &str) -> Election {
 async fn bind_pipe_or_attach(name: &str) -> Election {
     use tokio::net::windows::named_pipe::ServerOptions;
 
-    for _ in 0..20 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
         match ServerOptions::new()
             .first_pipe_instance(true)
             .reject_remote_clients(true)
             .create(name)
         {
             Ok(server) => {
-                tracing::info!(pipe = name, "ssh-connect: BROKER OWNER (holds devices, serves peers)");
+                tracing::info!(
+                    pipe = name,
+                    "ssh-connect: BROKER OWNER (holds devices, serves peers)"
+                );
                 return Election::Owner(OwnerListener {
                     name: name.to_string(),
                     server,
@@ -206,7 +233,8 @@ async fn bind_pipe_or_attach(name: &str) -> Election {
 async fn attach_pipe(name: &str) -> Attach {
     use tokio::net::windows::named_pipe::ClientOptions;
 
-    for _ in 0..40 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
         if let Ok(client) = ClientOptions::new().open(name) {
             use std::os::windows::io::AsRawHandle;
             if !crate::winsec::pipe_server_is_current_user(client.as_raw_handle() as _) {
@@ -304,7 +332,8 @@ async fn elect_unix(path: &std::path::Path) -> Election {
     // bind. Several proxies re-elect at once when the owner dies; if bind loses
     // the race, attach to whoever won instead of unlinking their socket.
     let _ = std::fs::remove_file(path);
-    for _ in 0..20 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
         match tokio::net::UnixListener::bind(path) {
             Ok(listener) => {
                 use std::os::unix::fs::PermissionsExt;
@@ -347,7 +376,8 @@ async fn attach_unix(path: &std::path::Path) -> Attach {
     }
     // Connected, but the handshake failed (owner is probably exiting).
     // Retry a few times before the caller replaces the socket.
-    for _ in 0..10 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let Ok(stream) = tokio::net::UnixStream::connect(path).await else {
             return Attach::Absent;

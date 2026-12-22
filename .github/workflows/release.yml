@@ -39,6 +39,21 @@ jobs:
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
 
+      - name: Confirm Streamable HTTP is in the binary (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          bin="target/${{ matrix.target }}/release/ssh-connect"
+          "$bin" --help | grep -F "mcp-http"
+          "$bin" --help | grep -F -- "--broker"
+
+      - name: Confirm Streamable HTTP is in the binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $help = & "target/${{ matrix.target }}/release/ssh-connect.exe" --help | Out-String
+          if ($help -notmatch "mcp-http") { throw "release binary is missing mcp-http" }
+          if ($help -notmatch "--broker") { throw "release binary is missing --broker" }
+
       - name: Package (Unix)
         if: runner.os != 'Windows'
         run: |

@@ -1,7 +1,7 @@
 use anyhow::Result;
-use rmcp::{ServiceExt, transport::stdio};
+use rmcp::{transport::stdio, ServiceExt};
 use std::net::IpAddr;
-use tracing_subscriber::{EnvFilter, fmt};
+use tracing_subscriber::{fmt, EnvFilter};
 
 mod broker;
 mod config;
@@ -27,8 +27,14 @@ const USAGE: &str = "\
 SSH-Connect — MCP server for SSH / Telnet / Serial
 
 Usage:
-  ssh-connect
+  ssh-connect [--broker | --standalone]
       run the MCP server on stdio (what MCP clients launch)
+      Default: a standalone process with its own sessions. Several chats on
+      the same computer can each start ssh-connect.
+      --broker       join the optional per-user broker and share live sessions
+                     and serial ports with other --broker instances
+      --standalone   explicit default; --no-broker is the same flag
+      SSHCONNECT_BROKER=1 enables --broker when no flag is given
   ssh-connect ui [--bind ADDR] [--port N] [--no-browser]
       open the local page for managing saved hosts
       --bind ADDR   listen address (default 127.0.0.1). --host is the same flag.
@@ -37,7 +43,7 @@ Usage:
       --port N      TCP port (default: a free port chosen by the OS)
       --no-browser  do not open a browser
   ssh-connect mcp-http [--bind ADDR] [--port N] [--token TOKEN]
-                       [--tls-cert FILE --tls-key FILE]
+                       [--tls-cert FILE --tls-key FILE] [--broker]
       serve MCP over Streamable HTTP so a client on another machine can connect
       --bind ADDR      listen address (default 127.0.0.1). --host is the same flag.
       --port N         TCP port (default 8080). The URL stays stable for clients.
@@ -46,6 +52,8 @@ Usage:
                        Prefer the environment variable: --token is visible in the process list.
       --tls-cert FILE  PEM certificate (required when --bind is not loopback)
       --tls-key FILE   unencrypted PEM private key (required together with --tls-cert)
+      --broker         share one session registry across HTTP sessions and join
+                       the optional stdio broker. Default: each HTTP session is isolated.
       Endpoint: http://<host>:<port>/mcp   (https:// when TLS is configured)
       Header:   Authorization: Bearer <token>
       Plain HTTP is only allowed on a loopback address (127.0.0.1, ::1, and the
@@ -57,10 +65,55 @@ Usage:
 With no arguments, a terminal opens the UI; a pipe starts the MCP server on stdio.
 Logging goes to stderr (RUST_LOG=info). A failed tool call does not exit the process.";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrokerChoice {
+    Default,
+    On,
+    Off,
+}
+
 enum Mode {
-    Mcp,
+    Mcp { broker: BrokerChoice },
     Ui(ui::UiOptions),
     McpHttp(mcp_http::McpHttpOptions),
+}
+
+fn env_broker_enabled() -> bool {
+    matches!(
+        std::env::var("SSHCONNECT_BROKER")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON")
+    )
+}
+
+fn resolve_broker(choice: BrokerChoice) -> bool {
+    match choice {
+        BrokerChoice::On => true,
+        BrokerChoice::Off => false,
+        BrokerChoice::Default => env_broker_enabled(),
+    }
+}
+
+fn take_broker_flag(choice: &mut BrokerChoice, flag: &str) -> Result<bool> {
+    match flag {
+        "--broker" => {
+            if *choice == BrokerChoice::Off {
+                anyhow::bail!("--broker cannot be combined with --standalone or --no-broker");
+            }
+            *choice = BrokerChoice::On;
+            Ok(true)
+        }
+        "--standalone" | "--no-broker" => {
+            if *choice == BrokerChoice::On {
+                anyhow::bail!("--broker cannot be combined with --standalone or --no-broker");
+            }
+            *choice = BrokerChoice::Off;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 fn parse_bind(s: &str) -> Result<IpAddr> {
@@ -77,16 +130,35 @@ fn parse_args() -> Result<Mode> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None if std::io::stdin().is_terminal() => Ok(Mode::Ui(parse_ui_args(&[])?)),
-        None => Ok(Mode::Mcp),
+        None => Ok(Mode::Mcp {
+            broker: BrokerChoice::Default,
+        }),
         _ => parse_args_from(&args),
     }
 }
 
 fn parse_args_from(args: &[String]) -> Result<Mode> {
-    match args.first().map(String::as_str) {
-        None => Ok(Mode::Mcp),
-        Some("ui") => Ok(Mode::Ui(parse_ui_args(&args[1..])?)),
-        Some("mcp-http") => Ok(Mode::McpHttp(parse_mcp_http_args(&args[1..])?)),
+    let mut broker = BrokerChoice::Default;
+    let mut rest = Vec::new();
+    for arg in args {
+        if take_broker_flag(&mut broker, arg)? {
+            continue;
+        }
+        rest.push(arg.clone());
+    }
+    match rest.first().map(String::as_str) {
+        None => Ok(Mode::Mcp { broker }),
+        Some("ui") => {
+            if broker != BrokerChoice::Default {
+                anyhow::bail!("ui does not take --broker or --standalone\n\n{USAGE}");
+            }
+            Ok(Mode::Ui(parse_ui_args(&rest[1..])?))
+        }
+        Some("mcp-http") => {
+            let mut opts = parse_mcp_http_args(&rest[1..])?;
+            opts.broker = resolve_broker(broker);
+            Ok(Mode::McpHttp(opts))
+        }
         Some("--version") | Some("-V") => {
             println!("ssh-connect {}", env!("CARGO_PKG_VERSION"));
             std::process::exit(0);
@@ -105,8 +177,12 @@ fn parse_ui_args(rest: &[String]) -> Result<ui::UiOptions> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--port" => {
-                let v = it.next().ok_or_else(|| anyhow::anyhow!("--port needs a value"))?;
-                opts.port = v.parse().map_err(|_| anyhow::anyhow!("invalid port '{v}'"))?;
+                let v = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--port needs a value"))?;
+                opts.port = v
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid port '{v}'"))?;
             }
             "--bind" | "--host" => {
                 let v = it
@@ -193,16 +269,22 @@ async fn main() -> Result<()> {
             return tokio::task::spawn_blocking(move || ui::run(rt, opts)).await?;
         }
         Mode::McpHttp(opts) => return mcp_http::run(opts).await,
-        Mode::Mcp => {}
+        Mode::Mcp { broker } => {
+            let server = if resolve_broker(broker) {
+                tracing::info!("Starting SSH-Connect MCP Server (broker)");
+                // Optional shared broker: serial/COM ports and live sessions
+                // are held by one owner process. See `broker`.
+                SshConnectServer::bootstrap().await
+            } else {
+                tracing::info!("Starting SSH-Connect MCP Server (standalone)");
+                SshConnectServer::standalone()
+            };
+            serve_stdio(server).await
+        }
     }
+}
 
-    tracing::info!("Starting SSH-Connect MCP Server");
-
-    // Elect a broker role so multiple instances share one set of live sessions.
-    // If this process is a proxy and the owner later exits, it re-elects in
-    // place; the stdio session stays up. See `broker`.
-    let server = SshConnectServer::bootstrap().await;
-
+async fn serve_stdio(server: SshConnectServer) -> Result<()> {
     let service = server
         .serve(stdio())
         .await
@@ -249,7 +331,7 @@ mod tests {
                 assert_eq!(opts.port, 8787);
                 assert!(!opts.open_browser);
             }
-            Mode::Mcp | Mode::McpHttp(_) => panic!("expected ui mode"),
+            Mode::Mcp { .. } | Mode::McpHttp(_) => panic!("expected ui mode"),
         }
     }
 
@@ -262,7 +344,7 @@ mod tests {
                 assert_eq!(opts.port, 0);
                 assert!(opts.open_browser);
             }
-            Mode::Mcp | Mode::McpHttp(_) => panic!("expected ui mode"),
+            Mode::Mcp { .. } | Mode::McpHttp(_) => panic!("expected ui mode"),
         }
     }
 
@@ -272,10 +354,7 @@ mod tests {
             parse_bind("localhost").unwrap(),
             IpAddr::V4(Ipv4Addr::LOCALHOST)
         );
-        assert_eq!(
-            parse_bind("::1").unwrap(),
-            IpAddr::V6(Ipv6Addr::LOCALHOST)
-        );
+        assert_eq!(parse_bind("::1").unwrap(), IpAddr::V6(Ipv6Addr::LOCALHOST));
     }
 
     #[test]
@@ -319,7 +398,7 @@ mod tests {
                     Some(std::path::Path::new("key.pem"))
                 );
             }
-            Mode::Mcp | Mode::Ui(_) => panic!("expected mcp-http mode"),
+            Mode::Mcp { .. } | Mode::Ui(_) => panic!("expected mcp-http mode"),
         }
     }
 
@@ -333,8 +412,9 @@ mod tests {
                 assert!(opts.token.is_none());
                 assert!(opts.tls_cert.is_none());
                 assert!(opts.tls_key.is_none());
+                assert!(!opts.broker);
             }
-            Mode::Mcp | Mode::Ui(_) => panic!("expected mcp-http mode"),
+            Mode::Mcp { .. } | Mode::Ui(_) => panic!("expected mcp-http mode"),
         }
     }
 
@@ -363,6 +443,129 @@ mod tests {
 
     #[test]
     fn no_args_stays_stdio_for_a_pipe() {
-        assert!(matches!(parse_args_from(&[]), Ok(Mode::Mcp)));
+        assert!(matches!(
+            parse_args_from(&[]),
+            Ok(Mode::Mcp {
+                broker: BrokerChoice::Default
+            })
+        ));
+    }
+
+    #[test]
+    fn stdio_broker_flags_parse() {
+        assert!(matches!(
+            parse_args_from(&args(&["--broker"])),
+            Ok(Mode::Mcp {
+                broker: BrokerChoice::On
+            })
+        ));
+        assert!(matches!(
+            parse_args_from(&args(&["--standalone"])),
+            Ok(Mode::Mcp {
+                broker: BrokerChoice::Off
+            })
+        ));
+        assert!(matches!(
+            parse_args_from(&args(&["--no-broker"])),
+            Ok(Mode::Mcp {
+                broker: BrokerChoice::Off
+            })
+        ));
+        let err = match parse_args_from(&args(&["--broker", "--standalone"])) {
+            Err(e) => e,
+            Ok(_) => panic!("combined broker flags must be rejected"),
+        };
+        assert!(format!("{err:#}").contains("cannot be combined"));
+    }
+
+    #[test]
+    fn mcp_http_broker_flag_is_opt_in() {
+        let mode = parse_args_from(&args(&["mcp-http", "--broker"])).unwrap();
+        match mode {
+            Mode::McpHttp(opts) => assert!(opts.broker),
+            Mode::Mcp { .. } | Mode::Ui(_) => panic!("expected mcp-http mode"),
+        }
+        assert!(USAGE.contains("mcp-http"));
+        assert!(USAGE.contains("--broker"));
+        assert!(USAGE.contains("--standalone"));
+        let mode = parse_args_from(&args(&["--standalone", "mcp-http"])).unwrap();
+        match mode {
+            Mode::McpHttp(opts) => assert!(!opts.broker),
+            Mode::Mcp { .. } | Mode::Ui(_) => panic!("expected mcp-http mode"),
+        }
+    }
+
+    fn ssh_connect_bin() -> std::path::PathBuf {
+        if let Ok(path) = std::env::var("CARGO_BIN_EXE_ssh-connect") {
+            return std::path::PathBuf::from(path);
+        }
+        let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        path.push("target");
+        path.push("debug");
+        path.push(format!("ssh-connect{}", std::env::consts::EXE_SUFFIX));
+        if !path.exists() {
+            let status = std::process::Command::new(env!("CARGO"))
+                .args(["build", "--bin", "ssh-connect"])
+                .status()
+                .expect("cargo build");
+            assert!(status.success(), "cargo build --bin ssh-connect failed");
+        }
+        path
+    }
+
+    async fn stdio_initialize(bin: &std::path::Path) -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut child = tokio::process::Command::new(bin)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .env_remove("SSHCONNECT_BROKER")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
+        let mut stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        let init = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "parallel-stdio", "version": "0.0.0"}
+            }
+        });
+        stdin
+            .write_all(format!("{init}\n").as_bytes())
+            .await
+            .expect("write initialize");
+        stdin.flush().await.expect("flush");
+        let mut lines = BufReader::new(stdout).lines();
+        let line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("stdio initialize timed out")
+            .expect("read stdout")
+            .expect("server closed stdout");
+        let _ = child.kill().await;
+        line
+    }
+
+    #[tokio::test]
+    async fn parallel_default_stdio_processes_initialize() {
+        let bin = ssh_connect_bin();
+        assert!(
+            bin.exists(),
+            "expected built binary at {} (cargo test --bin ssh-connect builds it)",
+            bin.display()
+        );
+        let started = std::time::Instant::now();
+        let (a, b) = tokio::join!(stdio_initialize(&bin), stdio_initialize(&bin));
+        assert!(a.contains("ssh-connect"), "first process initialize:\n{a}");
+        assert!(b.contains("ssh-connect"), "second process initialize:\n{b}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "two default stdio processes took {:?}",
+            started.elapsed()
+        );
     }
 }
